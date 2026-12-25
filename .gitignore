@@ -1,0 +1,21 @@
+.DS_Store
+.build/
+release/
+*.dmg
+*.app
+*.xcworkspace
+*.xcodeproj
+xcuserdata/
+DerivedData/
+
+# Agent rules and generated output
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.cursorrules
+.claude/
+.agents/
+.codex/
+.commandcode/
+brag-output/
+brag-output-*/

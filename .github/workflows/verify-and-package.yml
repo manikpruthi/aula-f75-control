@@ -1,0 +1,149 @@
+name: Verify and Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      self_sign:
+        description: 'Also create self-signed, not notarized installers'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-package:
+    name: Verify and Package (arm64)
+    runs-on: macos-15
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Apple Silicon runner environment
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "Runner arch: $arch"
+          test "$arch" = "arm64"
+          swift --version
+          xcrun --show-sdk-path
+
+      - name: Check shell script syntax
+        run: |
+          set -euo pipefail
+          bash -n build.sh
+          bash -n package.sh
+          bash -n .github/scripts/sign-pack-app.sh
+
+      - name: Run Swift protocol and safety tests
+        run: swift test
+
+      - name: Build and package Apple Silicon DMG
+        run: |
+          set -euo pipefail
+          export AULA_F75_ARCHS=arm64
+          export AULA_F75_BUILD_DIR="$RUNNER_TEMP/package-build"
+          ./package.sh
+
+      - name: Verify DMG, arm64 binary, ad-hoc signature, and checksums
+        run: |
+          set -euo pipefail
+          version="$(plutil -extract CFBundleShortVersionString raw -o - Resources/Info.plist)"
+          dmg_path="release/AulaF75Control-$version.dmg"
+          test -s "$dmg_path"
+          hdiutil verify "$dmg_path"
+
+          mount_dir="$RUNNER_TEMP/dmg-mount"
+          mkdir -p "$mount_dir"
+          trap 'hdiutil detach "$mount_dir" -quiet || true' EXIT
+          hdiutil attach "$dmg_path" -nobrowse -readonly -mountpoint "$mount_dir"
+          app_path="$mount_dir/Aula F75 Control.app"
+          test -d "$app_path"
+          test "$(readlink "$mount_dir/Applications")" = "/Applications"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_path/Contents/Info.plist")" = "com.manikpruthi.aula-f75-control"
+          mounted_archs="$(lipo -archs "$app_path/Contents/MacOS/AulaF75Control")"
+          echo "Mounted DMG app binary archs: $mounted_archs"
+          test "$mounted_archs" = "arm64"
+          codesign --verify --strict --verbose=2 "$app_path"
+          hdiutil detach "$mount_dir"
+          trap - EXIT
+
+          artifact_dir="$RUNNER_TEMP/artifact"
+          mkdir -p "$artifact_dir"
+          cp "$dmg_path" "$artifact_dir/AulaF75Control-$version.dmg"
+          (
+            cd "$artifact_dir"
+            shasum -a 256 "AulaF75Control-$version.dmg" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aula-f75-control-macos-arm64
+          path: ${{ runner.temp }}/artifact/
+          retention-days: 7
+          if-no-files-found: error
+
+  sign-installers:
+    name: Sign and verify installers (trusted main)
+    needs: verify-and-package
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.self_sign &&
+      github.repository == 'manikpruthi/aula-f75-control' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' &&
+      github.actor == 'manikpruthi' &&
+      github.triggering_actor == 'manikpruthi'
+    runs-on: macos-15
+    timeout-minutes: 15
+    environment: local-signing
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Resolve same-run build artifact
+        id: plan
+        run: |
+          set -euo pipefail
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          [[ "$version" =~ ^[0-9]+([.][0-9]+)*$ ]]
+          base="AulaF75Control-$version"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "artifact=aula-f75-control-macos-arm64" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/unsigned
+      - name: Check unsigned artifact before opening keychain
+        env:
+          PACKAGE_BASE: ${{ steps.plan.outputs.base }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/unsigned"
+          shasum -a 256 -c SHA256SUMS.txt
+          test -s "$PACKAGE_BASE.dmg"
+      - name: Sign app, rebuild and verify release archives
+        env:
+          MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}
+          MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+          PACKAGE_BASE: ${{ steps.plan.outputs.base }}
+        run: |
+          bash .github/scripts/sign-pack-app.sh \
+            "$RUNNER_TEMP/unsigned/$PACKAGE_BASE.dmg" "Aula F75 Control" \
+            "com.manikpruthi.aula-f75-control" "AulaF75Control" "$PACKAGE_BASE-self-signed" "$RUNNER_TEMP/signed" "0"
+      - name: Upload signed installers and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.plan.outputs.artifact }}-self-signed
+          path: |
+            ${{ runner.temp }}/signed/*.dmg
+            ${{ runner.temp }}/signed/SHA256SUMS.txt
+          retention-days: 7
+          if-no-files-found: error
