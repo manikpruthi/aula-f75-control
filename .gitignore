@@ -16,6 +16,8 @@ GEMINI.md
 .claude/
 .agents/
 .codex/
+.gemini/
+.cursor/
 .commandcode/
 brag-output/
 brag-output-*/
